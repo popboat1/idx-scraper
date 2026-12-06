@@ -144,6 +144,14 @@ class IDXScraper:
                     raise
 
                 delay = self.retry_backoff * (2**attempt)
+                # honor server Retry-After on HTTP 429 so WAF cooldown windows never drop symbols
+                if hasattr(e, "response") and e.response is not None and e.response.status_code == 429:
+                    ra = e.response.headers.get("Retry-After")
+                    if ra is not None:
+                        try:
+                            delay = max(delay, min(float(ra) + 1.0, 310.0))
+                        except ValueError:
+                            pass
                 logger.info(f"Retrying in {delay} seconds...")
                 await asyncio.sleep(delay)
         return {}
