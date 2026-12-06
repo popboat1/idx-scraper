@@ -314,7 +314,25 @@ class IDXScraper:
                 items = data.get("data", {}).get("running_trade", [])
 
                 if not items:
-                    break
+                    # stockbit can silently throttle mid-pagination by returning HTTP 200 with empty list;
+                    # if the previous page was full and ended mid-afternoon (>= 13:00), retry once before aborting
+                    if paginate and all_data and len(all_data) % limit == 0:
+                        earliest_seen = str(all_data[-1].get("time", ""))
+                        if earliest_seen >= "13:00:00":
+                            logger.warning(
+                                f"[{symbol}] Possible silent empty-200 throttle at page {page_count} "
+                                f"(rows={len(all_data)}, earliest={earliest_seen}); retrying once after backoff..."
+                            )
+                            await asyncio.sleep(max(3.0, self.rate_limit_delay * 3.0))
+                            data_retry = await self._request_with_backoff("GET", full_url)
+                            items = data_retry.get("data", {}).get("running_trade", [])
+                            if not items:
+                                raise RuntimeError(
+                                    f"Silent Stockbit throttle truncated {symbol} running_trade at "
+                                    f"{len(all_data)} rows (earliest={earliest_seen})."
+                                )
+                    if not items:
+                        break
 
                 for item in items:
 

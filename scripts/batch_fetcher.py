@@ -375,11 +375,13 @@ async def fetch_cycle(
             "Check STOCKBIT_TOKEN validity and API connectivity."
         )
 
-    # fail loudly if running_trades failed across the entire universe (prevents silent green ci runs with 0 rt)
-    if len(symbols) > 0 and rt_saved == 0:
+    # fail loudly if running_trades failed across the universe (catches both 0 rt and silent empty-200 shadow-throttling)
+    min_rt_required = 1 if len(symbols) < 20 else max(1, int(0.2 * len(symbols)))
+    if len(symbols) > 0 and rt_saved < min_rt_required:
         raise RuntimeError(
-            f"Batch scrape failed: 0/{len(symbols)} running_trades saved for date={date_str} "
-            f"(oq={oq_saved}, md={md_saved}). Check Stockbit running-trade endpoint and parameters."
+            f"Batch scrape failed: {rt_saved}/{len(symbols)} running_trades saved for date={date_str} "
+            f"(min_required={min_rt_required}, oq={oq_saved}, md={md_saved}). "
+            "Check Stockbit running-trade endpoint, parameters, or soft quota throttling."
         )
 
     return succeeded_count
