@@ -104,6 +104,11 @@ def normalize_broker_summary(brokers_buy: list, brokers_sell: list, symbol: str 
         })
     return normalized
 
+def _has_nonempty_parquet(path: Path) -> bool:
+    """checks whether a specific parquet artifact already exists and is non-empty."""
+    return path.is_file() and path.stat().st_size > 0
+
+
 def is_symbol_scraped(symbol_dir: Path) -> bool:
     """Checks if symbol directory already contains non-empty parquet data."""
     if not symbol_dir.exists():
@@ -192,76 +197,90 @@ async def fetch_single_symbol(
     date_str: str,
     api_date_str: str,
     force_recompute: bool = False,
+    skip_order_queue: bool = False,
 ) -> bool:
     """Fetches order queue, running trades, and market detector for a single symbol.
+    Checks each endpoint artifact independently when force_recompute is False so
+    missing files (e.g. running_trades.parquet) can be backfilled without clobbering
+    existing artifacts.
     Returns True if at least one non-empty parquet file exists for the symbol.
     """
-    if not force_recompute and is_symbol_scraped(symbol_dir):
+    oq_path = symbol_dir / "order_queue.parquet"
+    rt_path = symbol_dir / "running_trades.parquet"
+    md_path = symbol_dir / "market_detector.parquet"
+    bs_path = symbol_dir / "broker_summary.parquet"
+
+    need_oq = (not skip_order_queue) and (force_recompute or not _has_nonempty_parquet(oq_path))
+    need_rt = force_recompute or not _has_nonempty_parquet(rt_path)
+    need_md = force_recompute or not (_has_nonempty_parquet(md_path) and _has_nonempty_parquet(bs_path))
+
+    if not (need_oq or need_rt or need_md):
         logger.info(f"[{symbol}] Already scraped for date={date_str}. Skipping.")
         return True
         
     symbol_dir.mkdir(parents=True, exist_ok=True)
     
     # 1. Fetch Order Queue
-    try:
-        queue_data = await scraper.fetch_order_queue(
-            symbol=symbol, 
-            limit=100, 
-            paginate=True, 
-            max_pages=10000,
-            date=api_date_str,
-        )
-        if queue_data:
-            valid_orders = _filter_orders_for_date(queue_data, date_str, api_date_str)
-            if valid_orders:
-                table_q = pa.Table.from_pylist(valid_orders)
-                q_path = symbol_dir / "order_queue.parquet"
-                pq.write_table(table_q, q_path)
-                logger.info(f"[{symbol}] Saved {len(valid_orders)} orders to {q_path}")
-            else:
-                logger.warning(
-                    f"[{symbol}] Discarded {len(queue_data)} order_queue rows that did not match date={date_str}"
-                )
-    except Exception as e:
-        logger.error(f"Failed to fetch/save order queue for {symbol}: {e}")
+    if need_oq:
+        try:
+            queue_data = await scraper.fetch_order_queue(
+                symbol=symbol, 
+                limit=100, 
+                paginate=True, 
+                max_pages=10000,
+                date=api_date_str,
+            )
+            if queue_data:
+                valid_orders = _filter_orders_for_date(queue_data, date_str, api_date_str)
+                if valid_orders:
+                    table_q = pa.Table.from_pylist(valid_orders)
+                    pq.write_table(table_q, oq_path)
+                    logger.info(f"[{symbol}] Saved {len(valid_orders)} orders to {oq_path}")
+                else:
+                    logger.warning(
+                        f"[{symbol}] Discarded {len(queue_data)} order_queue rows that did not match date={date_str}"
+                    )
+        except Exception as e:
+            logger.error(f"Failed to fetch/save order queue for {symbol}: {e}")
         
     # 2. Fetch Running Trades
-    try:
-        trades = await scraper.fetch_running_trade(
-            symbol=symbol, 
-            limit=100, 
-            paginate=True, 
-            max_pages=10000,
-            date=api_date_str,
-        )
-        if trades:
-            table_trades = pa.Table.from_pylist(trades)
-            trades_path = symbol_dir / "running_trades.parquet"
-            pq.write_table(table_trades, trades_path)
-            logger.info(f"[{symbol}] Saved {len(trades)} running trades to {trades_path}")
-    except Exception as e:
-        logger.error(f"Failed to fetch/save running trades for {symbol}: {e}")
+    if need_rt:
+        try:
+            trades = await scraper.fetch_running_trade(
+                symbol=symbol, 
+                limit=100, 
+                paginate=True, 
+                max_pages=10000,
+                date=api_date_str,
+            )
+            if trades:
+                table_trades = pa.Table.from_pylist(trades)
+                pq.write_table(table_trades, rt_path)
+                logger.info(f"[{symbol}] Saved {len(trades)} running trades to {rt_path}")
+        except Exception as e:
+            logger.error(f"Failed to fetch/save running trades for {symbol}: {e}")
         
     # 3. Fetch Market Detector
-    try:
-        detector_data = await scraper.fetch_market_detector(symbol, api_date_str)
-        if detector_data:
-            bandar_list = detector_data.get("bandar_detector", [])
-            if bandar_list:
-                table_bandar = pa.Table.from_pylist(bandar_list)
-                pq.write_table(table_bandar, symbol_dir / "market_detector.parquet")
-                
-            brokers_buy = detector_data.get("brokers_buy", [])
-            brokers_sell = detector_data.get("brokers_sell", [])
-            brokers_all = normalize_broker_summary(brokers_buy, brokers_sell, symbol, date_str)
-            if brokers_all:
-                table_brokers = pa.Table.from_pylist(brokers_all)
-                pq.write_table(table_brokers, symbol_dir / "broker_summary.parquet")
-                
-            if bandar_list or brokers_all:
-                logger.info(f"[{symbol}] Saved market detector data to {symbol_dir}")
-    except Exception as e:
-        logger.error(f"Failed to fetch/save market detector for {symbol}: {e}")
+    if need_md:
+        try:
+            detector_data = await scraper.fetch_market_detector(symbol, api_date_str)
+            if detector_data:
+                bandar_list = detector_data.get("bandar_detector", [])
+                if bandar_list:
+                    table_bandar = pa.Table.from_pylist(bandar_list)
+                    pq.write_table(table_bandar, md_path)
+                    
+                brokers_buy = detector_data.get("brokers_buy", [])
+                brokers_sell = detector_data.get("brokers_sell", [])
+                brokers_all = normalize_broker_summary(brokers_buy, brokers_sell, symbol, date_str)
+                if brokers_all:
+                    table_brokers = pa.Table.from_pylist(brokers_all)
+                    pq.write_table(table_brokers, bs_path)
+                    
+                if bandar_list or brokers_all:
+                    logger.info(f"[{symbol}] Saved market detector data to {symbol_dir}")
+        except Exception as e:
+            logger.error(f"Failed to fetch/save market detector for {symbol}: {e}")
 
     scraped_ok = is_symbol_scraped(symbol_dir)
     if not scraped_ok and symbol_dir.exists():
@@ -279,6 +298,8 @@ async def fetch_cycle(
     concurrency: int = 6,
     force_recompute: bool = False,
     target_date: Optional[str] = None,
+    skip_order_queue: bool = False,
+    skip_ihsg: bool = False,
 ) -> int:
     if target_date:
         # parse explicit target date string YYYYMMDD
@@ -291,7 +312,8 @@ async def fetch_cycle(
     
     logger.info(
         f"Starting batch fetch for {len(symbols)} symbols (concurrency={concurrency}, "
-        f"force_recompute={force_recompute}). Trading Date: {date_str}"
+        f"force_recompute={force_recompute}, skip_order_queue={skip_order_queue}, "
+        f"skip_ihsg={skip_ihsg}). Trading Date: {date_str}"
     )
     
     sem = asyncio.Semaphore(max(1, int(concurrency)))
@@ -307,6 +329,7 @@ async def fetch_cycle(
                 date_str=date_str,
                 api_date_str=api_date_str,
                 force_recompute=force_recompute,
+                skip_order_queue=skip_order_queue,
             )
             await asyncio.sleep(scraper.rate_limit_delay)
             return ok
@@ -314,21 +337,49 @@ async def fetch_cycle(
     tasks = [worker(i, sym) for i, sym in enumerate(symbols)]
     results = await asyncio.gather(*tasks)
     succeeded_count = sum(1 for r in results if r)
-    logger.info(f"Completed symbol batch for date={date_str}: {succeeded_count}/{len(symbols)} symbols saved.")
-        
-    # fetch IHSG market summary & intraday prices
-    logger.info("Fetching IHSG data...")
-    await fetch_ihsg_data(scraper, base_output_dir, date_str)
 
-    # fetch global macro data
-    logger.info("Fetching global macro data...")
-    fetch_macro_data(base_output_dir, date_str)
+    # audit per-endpoint parquet coverage so silent endpoint-specific breakage is caught immediately
+    date_root = base_output_dir / f"date={date_str}"
+    oq_saved = sum(1 for sym in symbols if _has_nonempty_parquet(date_root / f"symbol={sym}" / "order_queue.parquet"))
+    rt_saved = sum(1 for sym in symbols if _has_nonempty_parquet(date_root / f"symbol={sym}" / "running_trades.parquet"))
+    md_saved = sum(
+        1
+        for sym in symbols
+        if _has_nonempty_parquet(date_root / f"symbol={sym}" / "market_detector.parquet")
+        or _has_nonempty_parquet(date_root / f"symbol={sym}" / "broker_summary.parquet")
+    )
+    logger.info(
+        f"Completed symbol batch for date={date_str}: {succeeded_count}/{len(symbols)} symbols saved "
+        f"(oq={oq_saved}, rt={rt_saved}, md={md_saved})."
+    )
+        
+    # fetch IHSG market summary & intraday prices (skip during historical backfills to avoid overwriting with live session)
+    if not skip_ihsg:
+        logger.info("Fetching IHSG data...")
+        await fetch_ihsg_data(scraper, base_output_dir, date_str)
+    else:
+        logger.info("Skipping IHSG intraday fetch (--skip-ihsg).")
+
+    # fetch global macro data (skip if macro_daily.parquet already exists on incremental backfill)
+    macro_daily_path = date_root / "macro" / "macro_daily.parquet"
+    if force_recompute or not _has_nonempty_parquet(macro_daily_path):
+        logger.info("Fetching global macro data...")
+        fetch_macro_data(base_output_dir, date_str)
+    else:
+        logger.info(f"Skipping macro fetch for date={date_str} (macro_daily.parquet already exists).")
 
     # fail loudly if universe was non-empty but zero stockbit symbols were saved
     if len(symbols) > 0 and succeeded_count == 0:
         raise RuntimeError(
             f"Batch scrape failed: 0/{len(symbols)} symbols saved for date={date_str}. "
             "Check STOCKBIT_TOKEN validity and API connectivity."
+        )
+
+    # fail loudly if running_trades failed across the entire universe (prevents silent green ci runs with 0 rt)
+    if len(symbols) > 0 and rt_saved == 0:
+        raise RuntimeError(
+            f"Batch scrape failed: 0/{len(symbols)} running_trades saved for date={date_str} "
+            f"(oq={oq_saved}, md={md_saved}). Check Stockbit running-trade endpoint and parameters."
         )
 
     return succeeded_count
@@ -415,6 +466,9 @@ def parse_cli_args(args: Optional[list[str]] = None):
     parser.add_argument("--concurrency", type=int, default=None, help="Number of concurrent symbol workers")
     parser.add_argument("--target-date", type=str, default=None, help="Explicit target trading date (YYYYMMDD) to scrape")
     parser.add_argument("--once", action="store_true", help="Run single fetch cycle and exit cleanly without entering 24h daemon sleep loop")
+    parser.add_argument("--skip-order-queue", action="store_true", help="Skip fetching order_queue (useful for historical date backfills)")
+    parser.add_argument("--skip-ihsg", action="store_true", help="Skip fetching live IHSG intraday/summary (useful for historical date backfills)")
+    parser.add_argument("--rate-limit-delay", type=float, default=None, help="Override inter-page rate limit delay in seconds")
     return parser.parse_known_args(args)[0]
 
 async def main():
@@ -433,6 +487,10 @@ async def main():
     base_output_dir = Path(idx_config.get("output_dir", "idx_data"))
     concurrency = args.concurrency if args.concurrency is not None else idx_config.get("concurrency", 6)
     force_recompute = args.force_recompute
+    raw_delay = getattr(args, "rate_limit_delay", None)
+    rate_limit_delay = float(raw_delay) if isinstance(raw_delay, (int, float)) else idx_config.get("rate_limit_delay", 1.0)
+    skip_order_queue = getattr(args, "skip_order_queue", False) is True
+    skip_ihsg = getattr(args, "skip_ihsg", False) is True
 
     scraper = IDXScraper(
         base_url=idx_config.get("base_url", "https://exodus.stockbit.com"),
@@ -440,7 +498,7 @@ async def main():
         timeout=idx_config.get("timeout", 10.0),
         max_retries=idx_config.get("max_retries", 5),
         retry_backoff=idx_config.get("retry_backoff", 2.0),
-        rate_limit_delay=idx_config.get("rate_limit_delay", 1.0),
+        rate_limit_delay=rate_limit_delay,
     )
 
     universe = UniverseManager()
@@ -464,6 +522,8 @@ async def main():
                 concurrency=concurrency,
                 force_recompute=force_recompute,
                 target_date=args.target_date,
+                skip_order_queue=skip_order_queue,
+                skip_ihsg=skip_ihsg,
             )
             if args.once:
                 # clean exit for one-shot batch tasks (e.g. github actions workflow)

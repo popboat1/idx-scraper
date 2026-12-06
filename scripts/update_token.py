@@ -50,8 +50,19 @@ DEFAULT_KEY_FILE = "idx-scraper_key.pem"
 
 
 def clean_token(raw_token: str) -> str:
-    """Normalize raw token string by stripping quotes, whitespace, and 'Bearer ' prefix."""
-    token = raw_token.strip().strip('"').strip("'")
+    """Normalize raw token string or extract JWT from Bearer/Cookie headers or cURL pastes."""
+    token = raw_token.strip()
+
+    # extract full jwt cleanly if user pasted a Cookie header, cURL snippet, or request headers
+    cookie_m = re.search(r"sb_social_access_token=([^\s;\"']+)", token)
+    if cookie_m:
+        token = cookie_m.group(1)
+    else:
+        bearer_m = re.search(r"Bearer\s+([^\s\"';]+)", token, flags=re.IGNORECASE)
+        if bearer_m and (len(token) > len(bearer_m.group(0)) or not token.startswith("Bearer ")):
+            token = bearer_m.group(1)
+
+    token = token.strip().strip('"').strip("'")
     if token.startswith("Bearer "):
         token = token[7:].strip()
     return token
@@ -480,6 +491,12 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         return 1
 
     token = clean_token(raw_token)
+    if "\u2026" in token:
+        logger.error(
+            "Token contains Firefox/DevTools truncation ellipsis ('…'). "
+            "Use Right-Click -> Copy Value (or Storage -> Cookies -> sb_social_access_token) so it is not truncated."
+        )
+        return 1
 
     # 1. JWT Inspection
     info = inspect_jwt_payload(token)
