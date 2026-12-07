@@ -13,9 +13,18 @@ on:
       concurrency:
         description: 'Scraper concurrent workers'
         required: false
-        default: '6'
+        default: '3'
+      rate_limit_delay:
+        description: 'Inter-page rate limit delay in seconds'
+        required: false
+        default: '1.0'
       force_recompute:
         description: 'Force re-download of already scraped symbols'
+        type: boolean
+        required: false
+        default: false
+      skip_order_queue:
+        description: 'Skip order_queue & live IHSG (for historical running_trades backfill)'
         type: boolean
         required: false
         default: false
@@ -56,23 +65,32 @@ jobs:
         env:
           STOCKBIT_TOKEN: ${{ secrets.STOCKBIT_TOKEN }}
         run: |
-          ARGS="--once --concurrency ${{ github.event.inputs.concurrency || '6' }}"
+          ARGS="--once --concurrency ${{ github.event.inputs.concurrency || '3' }} --rate-limit-delay ${{ github.event.inputs.rate_limit_delay || '1.0' }}"
           if [ -n "${{ github.event.inputs.target_date }}" ]; then
             ARGS="$ARGS --target-date ${{ github.event.inputs.target_date }}"
           fi
           if [ "${{ github.event.inputs.force_recompute }}" = "true" ]; then
             ARGS="$ARGS --force-recompute"
           fi
+          if [ "${{ github.event.inputs.skip_order_queue }}" = "true" ]; then
+            ARGS="$ARGS --skip-order-queue --skip-ihsg"
+          fi
           echo "Running: python scripts/batch_fetcher.py $ARGS"
           python scripts/batch_fetcher.py $ARGS
 
       - name: Sync Parquet Partitions to Google Drive
+        # always upload scraped artifacts (e.g. live-only order_queue/IHSG) even if running_trades fails due to soft quota throttling
+        if: ${{ !cancelled() }}
         run: |
           if [ -d "idx_data" ]; then
-            echo "Starting rclone sync to gdrive:idx-mbo-data..."
-            rclone copy idx_data/ gdrive:idx-mbo-data/ --transfers 16 --checkers 16 --drive-chunk-size 64M --fast-list -v --stats 30s
+            # sync only scraped date partitions with --no-traverse to avoid listing 250k+ drive files and hitting 403 quota limits
+            for date_dir in idx_data/date=*; do
+              [ -d "$date_dir" ] || continue
+              part_name=$(basename "$date_dir")
+              echo "Starting scoped rclone copy for $part_name to gdrive:idx-mbo-data/$part_name..."
+              rclone copy "$date_dir/" "gdrive:idx-mbo-data/$part_name/" --no-traverse --transfers 8 --checkers 8 --tpslimit 8 --tpslimit-burst 8 --drive-chunk-size 64M -v --stats 30s
+            done
             echo "Sync completed successfully."
           else
             echo "Warning: idx_data directory was not found. Nothing to sync."
-            exit 1
           fi
